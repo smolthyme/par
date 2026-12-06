@@ -18,13 +18,21 @@ from .pyPEG import Symbol, parseLine
 _ = lru_cache(maxsize=256)(re.compile)
 
 _TAG_TOKEN_RE = _(r'(?<!\w)(?:@(?P<mention_name>[A-Za-z][\w.-]*)(?:\((?P<mention_value>[^)]*)\))?|(?P<meta_key>[a-z]\w*):(?P<meta_value>\S+)|#(?P<hashtag_name>[A-Za-z][\w-]*)|\+(?P<project_name>[A-Za-z][\w-]*))')
-_STATUS_NAMES = frozenset({'done', 'cancelled', 'blocked'})
-_STATUS_AT = frozenset({'done', 'cancelled', 'blocked'})
+_STATUS_NAMES = frozenset({'done', 'cancelled', 'blocked', 'question', 'bullet'})
+_STATUS_AT = frozenset(_STATUS_NAMES)
 _CLOSED = frozenset({'done', 'cancelled'})
-_STATUS_MARKERS = {'open': '[ ]', 'progress': '[/]', 'done': '[x]', 'blocked': '[-]', 'cancelled': '[-]'}
-_CYCLE_STATUS   = ['open', 'progress', 'done', 'cancelled']
-_CHAR_MAP       = { 'x': 'done', 'y': 'done', '/': 'progress', '-': 'cancelled',
-                    ' ': 'open', 'o': 'open', 'n': 'cancelled'}
+_CYCLE_STATUS   = ['open', 'progress', 'question', 'bullet', 'done', 'cancelled']
+_CHAR_MAP       = { 'x': 'done', 'y': 'done',     '/': 'progress','-': 'cancelled',
+                    ' ': 'open', '?': 'question', 'o': 'bullet',  'n': 'cancelled'}
+_STATUS_MARKERS = {
+    'open'     : '[ ]',
+    'progress' : '[/]',
+    'done'     : '[x]',
+    'blocked'  : '[-]',
+    'cancelled': '[-]',
+    'question' : '[?]',
+    'bullet'   : '[o]',
+}
 
 type ThingKind = Literal['item', 'section', 'session']
 
@@ -35,6 +43,8 @@ class TodoStatus(str, Enum):
     DONE = 'done'
     BLOCKED = 'blocked'
     CANCELLED = 'cancelled'
+    QUESTION = 'question'
+    BULLET = 'bullet'
 
     def marker(self) -> str:
         return _STATUS_MARKERS[self.value]
@@ -98,6 +108,19 @@ class Tag:
     @classmethod
     def priority(cls, name: str, value: str | None = None) -> 'Tag':
         return cls('priority', name, value)
+
+    def to_text(self) -> str:
+        """Return the canonical inline representation of this tag."""
+        priority = self.value or self.name
+        return (
+            f'@{self.name}{f"({self.value})" if self.value else ""}' if self.kind == 'mention' else
+            f'#{self.name}' if self.kind == 'hashtag' else
+            f'+{self.name}' if self.kind == 'project' else
+            f'({priority})' if self.kind == 'priority' and len(priority) == 1 and priority.isupper() else
+            f'@priority({priority})' if self.kind == 'priority' else
+            f'{self.name}:{self.value}' if self.value else
+            self.name
+        )
 
 
 @dataclass(slots=True)
@@ -378,7 +401,7 @@ class TodoGrammar(dict):
         def header(): return name, _(r'[ \t]+TODO:[ \t]*', re.IGNORECASE), eol
         def project_name(): return _(rf'\S(?:.*?\S)?(?=\s*:[ \t]*(?:{eol_re}))')
         def project(): return indent, project_name, _(r'\s*:[ \t]*'), eol
-        def checkbox(): return _(r'\[[ xX/\-]\]')
+        def checkbox(): return _(r'\[[ xX/\-?oO]\]')
         def text(): return _(r'[^\n]*')
         def bullet(): return _(r'[-*\u2022+]|\d+[.)]')
         def bullet_item(): return indent, bullet, space, 0, checkbox, 0, space, text
@@ -478,8 +501,13 @@ class _ASTBuilder:
         self.item_stack.clear()
 
     def _visit_heading(self, node: Symbol) -> None:
-        level = len(_child_text(node, 'heading_level'))
-        text, tags = _extract_tags(_child_text(node, 'heading_text', strip=True))
+        match = _(r'^(?P<level>#{1,6})[ \t]+(?P<text>.*)$').match(node.text.rstrip('\n'))
+        if not match:
+            return
+        level = len(match.group('level'))
+        text, tags = _extract_tags(match.group('text').strip())
+        if level > 1 and text.endswith(':'):
+            text = text[:-1].rstrip()
         if level == 1 and not self.title_seen:
             self.doc.title, self.doc.title_tags = text or None, tags
             self.title_seen = True
@@ -495,8 +523,15 @@ class _ASTBuilder:
 
     def _visit_project(self, node: Symbol) -> None:
         indent = len(_child_text(node, 'indent').expandtabs(4))
-        text, tags = _extract_tags(_child_text(node, 'project_name', strip=True))
-        self._start_section(text, tags, level=2, indent=indent)
+        project_text = _child_text(node, 'project_name', strip=True)
+        match = _(r'^(?P<level>#{1,6})[ \t]+(?P<text>.*)$').match(project_text)
+        if match:
+            level = len(match.group('level'))
+            text, tags = _extract_tags(match.group('text').strip())
+            self._start_section(text, tags, level=level)
+        else:
+            text, tags = _extract_tags(project_text)
+            self._start_section(text, tags, level=2, indent=indent)
 
     def _visit_field(self, node: Symbol) -> None:
         if key := _child_text(node, 'key', strip=True).lower():
@@ -569,7 +604,7 @@ def _extract_tags(line: str) -> tuple[str, list[Tag]]:
     text, tags = line.strip(), []
     while text:
         match text:
-            case _ if (m := _(r'^\[([ xX/\-])\](?:\s+|$)').match(text)) and (status := TodoStatus.from_char(m.group(1))):
+            case _ if (m := _(r'^\[([ xX/\-?oO])\](?:\s+|$)').match(text)) and (status := TodoStatus.from_char(m.group(1))):
                 tags.append(Tag.status(status.tag_name()))
                 text = text[m.end():].lstrip()
             case _ if m := _(r'^x\s+(?:(\d{4}-\d{2}-\d{2})\s+)?').match(text):
@@ -612,33 +647,22 @@ def _extract_tags(line: str) -> tuple[str, list[Tag]]:
     return clean, deduped
 
 
-def _format_tag(tag: Tag) -> str:
-    return (
-        f'@{tag.name}{f"({tag.value})" if tag.value else ""}' if tag.kind == 'mention' else
-        f'#{tag.name}' if tag.kind == 'hashtag' else
-        f'+{tag.name}' if tag.kind == 'project' else
-        f'({tag.value or tag.name})' if tag.kind == 'priority' else
-        f'{tag.name}:{tag.value}' if tag.value else
-        tag.name
-    )
-
-
 def _format_tags(tags: list[Tag], *, primary_status: TodoStatus | None = None) -> str:
     groups = {'mention': [], 'hashtag': [], 'project': [], 'priority': [], 'meta': []}
     for tag in tags:
         match tag.kind:
             case 'mention':
-                groups['mention'].append(_format_tag(tag))
+                groups['mention'].append(tag.to_text())
             case 'hashtag':
-                groups['hashtag'].append(_format_tag(tag))
+                groups['hashtag'].append(tag.to_text())
             case 'project':
-                groups['project'].append(_format_tag(tag))
+                groups['project'].append(tag.to_text())
             case 'priority':
-                groups['priority'].append(_format_tag(tag))
+                groups['priority'].append(tag.to_text())
             case 'status' if tag.value is None and primary_status and TodoStatus.from_tag_name(tag.name) == primary_status:
                 pass
             case _:
-                groups['meta'].append(_format_tag(tag))
+                groups['meta'].append(tag.to_text())
     return '  '.join(part for part in [*groups['mention'], *groups['hashtag'], *groups['project'], *groups['priority'], *groups['meta']] if part)
 
 
